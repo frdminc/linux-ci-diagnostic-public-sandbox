@@ -1,0 +1,479 @@
+name: Qualify Go static SDK
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: frdminc/sudo-secretspec
+          ref: 32e1c73b15f47c4209717f01493f3e6212688519
+      # The musl rebuild of the full provider stack plus the Nix store overflows
+      # the ~14GB free on a hosted runner.
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/ghc \
+            /usr/local/share/boost /usr/local/share/powershell
+          sudo docker image prune --all --force
+          df -h /
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31.11.2
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: devenv
+      - name: Check locked inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          shell="$RUNNER_TEMP/minimal-static-shell.nix"
+          cat > "$shell" <<'MINIMAL_NIX'
+          # Candidate only: provision the same core inputs without the full devenv CLI.
+          { source }:
+          let
+            nixpkgsSrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/NixOS/nixpkgs/tarball/2f3aa44ed8975f834c76d5ca91b11c42c3158097";
+              sha256 = "sha256-NXm7qYzRNNlta35BWCnmdhwLBXe+gzk3zxx3GsevUvk=";
+            };
+            rustOverlaySrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/oxalica/rust-overlay/tarball/89e26eeaafa88a2ede4778734acc794ff0299beb";
+              sha256 = "sha256-c20YZQKzQ27qC6Wh729fWRTpI7oV4+7Ur4icKssD4Wc=";
+            };
+            pkgs = import nixpkgsSrc { system = "x86_64-linux"; overlays = [ (import rustOverlaySrc) ]; };
+            rust = pkgs.rust-bin.fromRustupToolchainFile (source + "/rust-toolchain.toml");
+            musl = "${pkgs.pkgsCross.musl64.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
+            hostRustLinker = pkgs.writeShellScript "devenv-rust-linker" ''
+              exec ${pkgs.lib.getExe pkgs.clang} --ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld "$@"
+            '';
+          in pkgs.mkShell {
+            nativeBuildInputs = with pkgs; [
+              rust go pkg-config cmake meson ninja rustPlatform.bindgenHook clang
+              gnumake git file jq python3 coreutils which gawk
+            ];
+            buildInputs = [ pkgs.sqlite ];
+            # Host build scripts use the native GNU target; the musl target stays separate.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${hostRustLinker}";
+            GOROOT = "${pkgs.go}/share/go/";
+            GOTOOLCHAIN = "local";
+            shellHook = ''
+              export GOPATH="''${RUNNER_TEMP:?runner scratch is required}/go"
+              export PATH="$GOPATH/bin:$PATH"
+            '';
+            CC_x86_64_unknown_linux_musl = musl;
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = musl;
+            MUSL_CC = musl;
+            MUSL_STATIC_LDFLAGS = "-L${pkgs.pkgsStatic.libunwind}/lib";
+          }
+          MINIMAL_NIX
+          test "$(git rev-parse HEAD)" = 32e1c73b15f47c4209717f01493f3e6212688519
+          python3 - <<'PYTHON'
+          import json, pathlib, re
+          nodes=json.load(open("devenv.lock"))["nodes"]
+          shell=(pathlib.Path(__import__("os").environ["RUNNER_TEMP"])/"minimal-static-shell.nix").read_text()
+          for key in ("nixpkgs", "rust-overlay"):
+              node=nodes[key]["locked"]
+              url="https://api.github.com/repos/{owner}/{repo}/tarball/{rev}".format(**node)
+              if shell.count('url = "'+url+'";') != 1 or shell.count('sha256 = "'+node["narHash"]+'";') != 1:
+                  raise SystemExit("unexpected pin for "+key)
+              print(key,node["rev"],node["narHash"])
+          PYTHON
+          nix --version
+          df -h / /nix/store
+      - name: Build and smoke test the fully-static binary
+        run: |
+          set -euo pipefail
+          shell="$RUNNER_TEMP/minimal-static-shell.nix"
+          cat > "$shell" <<'MINIMAL_NIX'
+          # Candidate only: provision the same core inputs without the full devenv CLI.
+          { source }:
+          let
+            nixpkgsSrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/NixOS/nixpkgs/tarball/2f3aa44ed8975f834c76d5ca91b11c42c3158097";
+              sha256 = "sha256-NXm7qYzRNNlta35BWCnmdhwLBXe+gzk3zxx3GsevUvk=";
+            };
+            rustOverlaySrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/oxalica/rust-overlay/tarball/89e26eeaafa88a2ede4778734acc794ff0299beb";
+              sha256 = "sha256-c20YZQKzQ27qC6Wh729fWRTpI7oV4+7Ur4icKssD4Wc=";
+            };
+            pkgs = import nixpkgsSrc { system = "x86_64-linux"; overlays = [ (import rustOverlaySrc) ]; };
+            rust = pkgs.rust-bin.fromRustupToolchainFile (source + "/rust-toolchain.toml");
+            musl = "${pkgs.pkgsCross.musl64.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
+            hostRustLinker = pkgs.writeShellScript "devenv-rust-linker" ''
+              exec ${pkgs.lib.getExe pkgs.clang} --ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld "$@"
+            '';
+          in pkgs.mkShell {
+            nativeBuildInputs = with pkgs; [
+              rust go pkg-config cmake meson ninja rustPlatform.bindgenHook clang
+              gnumake git file jq python3 coreutils which gawk
+            ];
+            buildInputs = [ pkgs.sqlite ];
+            # Host build scripts use the native GNU target; the musl target stays separate.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${hostRustLinker}";
+            GOROOT = "${pkgs.go}/share/go/";
+            GOTOOLCHAIN = "local";
+            shellHook = ''
+              export GOPATH="''${RUNNER_TEMP:?runner scratch is required}/go"
+              export PATH="$GOPATH/bin:$PATH"
+            '';
+            CC_x86_64_unknown_linux_musl = musl;
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = musl;
+            MUSL_CC = musl;
+            MUSL_STATIC_LDFLAGS = "-L${pkgs.pkgsStatic.libunwind}/lib";
+          }
+          MINIMAL_NIX
+          # shellcheck disable=SC2016
+          nix-shell "$shell" --arg source "$GITHUB_WORKSPACE" --run '
+            set -euo pipefail
+            # Stage the release musl archive + header + generated cgo LDFLAGS
+            # (cargo compiles the C deps with the musl cc via the CC_/linker env).
+            ( cd secretspec-go && SECRETSPEC_FFI_TARGET=x86_64-unknown-linux-musl \
+                SECRETSPEC_FFI_PROFILE=release bash scripts/stage-staticlib.sh )
+
+            # A self-contained smoke program: build it fully static and assert it.
+            smoke="$RUNNER_TEMP/ssstatic"
+            mkdir -p "$smoke"
+            cat > "$smoke/main.go" <<EOF
+          package main
+          import (
+            "fmt"
+            secretspec "github.com/cachix/secretspec/secretspec-go"
+          )
+          func main() {
+            v, err := secretspec.ABIVersion()
+            if err != nil { panic(err) }
+            fmt.Println("abi", v)
+          }
+          EOF
+            cat > "$smoke/go.mod" <<EOF
+          module example.com/ssstatic
+          go 1.23
+          require github.com/cachix/secretspec/secretspec-go v0.0.0
+          replace github.com/cachix/secretspec/secretspec-go => $GITHUB_WORKSPACE/secretspec-go
+          EOF
+            cd "$smoke"
+            GOFLAGS=-mod=mod CGO_ENABLED=1 CC="$MUSL_CC" CGO_LDFLAGS="$MUSL_STATIC_LDFLAGS" \
+              go build -buildvcs=false -tags static \
+                -ldflags "-linkmode external -extldflags \"-static\"" -o ssstatic .
+            file ssstatic
+            file ssstatic | grep -q "statically linked"
+            # ldd exits non-zero on a fully static binary, and pipefail would
+            # propagate that through the pipe (aborting under set -e even when
+            # grep matched), so capture its output first, then assert it reports
+            # no dynamic dependencies.
+            ldd_out="$(ldd ssstatic 2>&1 || true)"
+            echo "$ldd_out" | grep -qE "not a dynamic executable|statically linked"
+            ./ssstatic
+          '
+      - name: Inspect binary and ordered native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/ssstatic/ssstatic"
+          file "$bin"
+          readelf -h "$bin" | grep 'Machine:.*X86-64'
+          readelf -lW "$bin" > "$RUNNER_TEMP/ph"
+          readelf -dW "$bin" > "$RUNNER_TEMP/dyn"
+          if grep -E 'INTERP|NEEDED' "$RUNNER_TEMP/ph" "$RUNNER_TEMP/dyn"; then exit 1; fi
+          "$bin" > "$RUNNER_TEMP/abi"
+          printf 'abi 0.21.1-sudo.17\n' | cmp - "$RUNNER_TEMP/abi"
+          cat "$RUNNER_TEMP/abi"
+          df -h / /nix/store
+
+          nix-shell "$RUNNER_TEMP/minimal-static-shell.nix" --arg source "$GITHUB_WORKSPACE" --run '
+            set -euo pipefail
+            rustc -vV
+            cargo --version
+            go version
+            go env GOOS GOARCH GOROOT GOPATH GOTOOLCHAIN
+            clang --version
+            "$MUSL_CC" -dumpmachine
+            "$MUSL_CC" --version
+            "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER" -Wl,--version
+            printenv | grep -E "^(CC_x86_64_unknown_linux_musl|CARGO_TARGET_X86_64_UNKNOWN_LINUX_(MUSL|GNU)_LINKER|MUSL_CC|MUSL_STATIC_LDFLAGS|NIX_LDFLAGS|BINDGEN_EXTRA_CLANG_ARGS|PKG_CONFIG_PATH)="
+            cargo rustc -q -p libsecretspec --release --target x86_64-unknown-linux-musl --crate-type staticlib -- --print native-static-libs 2>&1 | tee "$RUNNER_TEMP/native"
+          '
+          libs=$(sed -n 's/^note: native-static-libs: //p' "$RUNNER_TEMP/native" | tail -1)
+          test -n "$libs"
+          grep -Fx "#cgo LDFLAGS: \${SRCDIR}/lib/libsecretspec_linux_amd64.a $libs" secretspec-go/cgo_ldflags_linux_amd64.go
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-static-x86_64-linux-musl
+          path: |
+            secretspec-go/lib/*.a
+            secretspec-go/include/secretspec.h
+            secretspec-go/cgo_ldflags_*.go
+
+  package:
+    needs: static
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: frdminc/sudo-secretspec
+          ref: 32e1c73b15f47c4209717f01493f3e6212688519
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: go-static-x86_64-linux-musl
+          path: staged
+      - name: Verify payload and package SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' cgo_ldflags_linux_amd64.go include/secretspec.h lib/libsecretspec_linux_amd64.a > "$RUNNER_TEMP/expected"
+          (cd staged && find . -type f -printf '%P\n' | LC_ALL=C sort) | diff -u "$RUNNER_TEMP/expected" -
+          cmp staged/include/secretspec.h libsecretspec/include/secretspec.h
+          test -s staged/lib/libsecretspec_linux_amd64.a
+          readelf -h staged/lib/libsecretspec_linux_amd64.a | awk '/Machine:/{n++;if(!/X86-64/) bad=1} END {exit (!n || bad)}'
+          flags=staged/cgo_ldflags_linux_amd64.go
+          cat "$flags"
+          grep -Fx '//go:build static && !pkgconfig && linux && amd64' "$flags"
+          grep -F '#cgo LDFLAGS: ${SRCDIR}/lib/libsecretspec_linux_amd64.a ' "$flags"
+          if grep -E '/nix/store|/home/|/tmp/' "$flags"; then exit 1; fi
+
+          asset="secretspec-go-static-x86_64-linux-musl.tar.gz"
+          tar -czf "$asset" -C staged .
+          sha256sum "$asset" > "$asset.sha256"
+          sha256sum -c "$asset.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualified-sdk
+          if-no-files-found: error
+          path: |
+            secretspec-go-static-x86_64-linux-musl.tar.gz
+            secretspec-go-static-x86_64-linux-musl.tar.gz.sha256
+  consumer:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: frdminc/sudo-secretspec
+          ref: 32e1c73b15f47c4209717f01493f3e6212688519
+      # The musl rebuild of the full provider stack plus the Nix store overflows
+      # the ~14GB free on a hosted runner.
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/ghc \
+            /usr/local/share/boost /usr/local/share/powershell
+          sudo docker image prune --all --force
+          df -h /
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31.11.2
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: devenv
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qualified-sdk
+          path: download
+      - name: Verify checksum and install in clean binding
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd download && sha256sum -c secretspec-go-static-x86_64-linux-musl.tar.gz.sha256)
+          mkdir staged
+          tar -xzf download/secretspec-go-static-x86_64-linux-musl.tar.gz -C staged
+          printf '%s\n' cgo_ldflags_linux_amd64.go include/secretspec.h lib/libsecretspec_linux_amd64.a > "$RUNNER_TEMP/expected"
+          (cd staged && find . -type f -printf '%P\n' | LC_ALL=C sort) | diff -u "$RUNNER_TEMP/expected" -
+          cmp staged/include/secretspec.h libsecretspec/include/secretspec.h
+          test -s staged/lib/libsecretspec_linux_amd64.a
+          readelf -h staged/lib/libsecretspec_linux_amd64.a | awk '/Machine:/{n++;if(!/X86-64/) bad=1} END {exit (!n || bad)}'
+          flags=staged/cgo_ldflags_linux_amd64.go
+          cat "$flags"
+          grep -Fx '//go:build static && !pkgconfig && linux && amd64' "$flags"
+          grep -F '#cgo LDFLAGS: ${SRCDIR}/lib/libsecretspec_linux_amd64.a ' "$flags"
+          if grep -E '/nix/store|/home/|/tmp/' "$flags"; then exit 1; fi
+
+          test ! -d target
+          cp -R staged/. secretspec-go/
+      - name: Link fresh consumer
+        run: |
+          set -euo pipefail
+          shell="$RUNNER_TEMP/minimal-static-shell.nix"
+          cat > "$shell" <<'MINIMAL_NIX'
+          # Candidate only: provision the same core inputs without the full devenv CLI.
+          { source }:
+          let
+            nixpkgsSrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/NixOS/nixpkgs/tarball/2f3aa44ed8975f834c76d5ca91b11c42c3158097";
+              sha256 = "sha256-NXm7qYzRNNlta35BWCnmdhwLBXe+gzk3zxx3GsevUvk=";
+            };
+            rustOverlaySrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/oxalica/rust-overlay/tarball/89e26eeaafa88a2ede4778734acc794ff0299beb";
+              sha256 = "sha256-c20YZQKzQ27qC6Wh729fWRTpI7oV4+7Ur4icKssD4Wc=";
+            };
+            pkgs = import nixpkgsSrc { system = "x86_64-linux"; overlays = [ (import rustOverlaySrc) ]; };
+            rust = pkgs.rust-bin.fromRustupToolchainFile (source + "/rust-toolchain.toml");
+            musl = "${pkgs.pkgsCross.musl64.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
+            hostRustLinker = pkgs.writeShellScript "devenv-rust-linker" ''
+              exec ${pkgs.lib.getExe pkgs.clang} --ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld "$@"
+            '';
+          in pkgs.mkShell {
+            nativeBuildInputs = with pkgs; [
+              rust go pkg-config cmake meson ninja rustPlatform.bindgenHook clang
+              gnumake git file jq python3 coreutils which gawk
+            ];
+            buildInputs = [ pkgs.sqlite ];
+            # Host build scripts use the native GNU target; the musl target stays separate.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${hostRustLinker}";
+            GOROOT = "${pkgs.go}/share/go/";
+            GOTOOLCHAIN = "local";
+            shellHook = ''
+              export GOPATH="''${RUNNER_TEMP:?runner scratch is required}/go"
+              export PATH="$GOPATH/bin:$PATH"
+            '';
+            CC_x86_64_unknown_linux_musl = musl;
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = musl;
+            MUSL_CC = musl;
+            MUSL_STATIC_LDFLAGS = "-L${pkgs.pkgsStatic.libunwind}/lib";
+          }
+          MINIMAL_NIX
+          # shellcheck disable=SC2016
+          nix-shell "$shell" --arg source "$GITHUB_WORKSPACE" --run '
+            set -euo pipefail
+            # A self-contained smoke program: build it fully static and assert it.
+            smoke="$RUNNER_TEMP/ssstatic"
+            mkdir -p "$smoke"
+            cat > "$smoke/main.go" <<EOF
+          package main
+          import (
+            "fmt"
+            secretspec "github.com/cachix/secretspec/secretspec-go"
+          )
+          func main() {
+            v, err := secretspec.ABIVersion()
+            if err != nil { panic(err) }
+            fmt.Println("abi", v)
+          }
+          EOF
+            cat > "$smoke/go.mod" <<EOF
+          module example.com/ssstatic
+          go 1.23
+          require github.com/cachix/secretspec/secretspec-go v0.0.0
+          replace github.com/cachix/secretspec/secretspec-go => $GITHUB_WORKSPACE/secretspec-go
+          EOF
+            cd "$smoke"
+            GOFLAGS=-mod=mod CGO_ENABLED=1 CC="$MUSL_CC" CGO_LDFLAGS="$MUSL_STATIC_LDFLAGS" \
+              go build -buildvcs=false -tags static \
+                -ldflags "-linkmode external -extldflags \"-static\"" -o ssstatic .
+            file ssstatic
+            file ssstatic | grep -q "statically linked"
+            # ldd exits non-zero on a fully static binary, and pipefail would
+            # propagate that through the pipe (aborting under set -e even when
+            # grep matched), so capture its output first, then assert it reports
+            # no dynamic dependencies.
+            ldd_out="$(ldd ssstatic 2>&1 || true)"
+            echo "$ldd_out" | grep -qE "not a dynamic executable|statically linked"
+            ./ssstatic
+          '
+      - name: Verify independent consumer
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/ssstatic/ssstatic"
+          file "$bin"
+          readelf -h "$bin" | grep 'Machine:.*X86-64'
+          readelf -lW "$bin" > "$RUNNER_TEMP/ph"
+          readelf -dW "$bin" > "$RUNNER_TEMP/dyn"
+          if grep -E 'INTERP|NEEDED' "$RUNNER_TEMP/ph" "$RUNNER_TEMP/dyn"; then exit 1; fi
+          "$bin" > "$RUNNER_TEMP/abi"
+          printf 'abi 0.21.1-sudo.17\n' | cmp - "$RUNNER_TEMP/abi"
+          cat "$RUNNER_TEMP/abi"
+          df -h / /nix/store
+
+  propagation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: frdminc/sudo-secretspec
+          ref: 32e1c73b15f47c4209717f01493f3e6212688519
+      # The musl rebuild of the full provider stack plus the Nix store overflows
+      # the ~14GB free on a hosted runner.
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/ghc \
+            /usr/local/share/boost /usr/local/share/powershell
+          sudo docker image prune --all --force
+          df -h /
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31.11.2
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: devenv
+      - name: Require inner failure to reach runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          shell="$RUNNER_TEMP/minimal-static-shell.nix"
+          cat > "$shell" <<'MINIMAL_NIX'
+          # Candidate only: provision the same core inputs without the full devenv CLI.
+          { source }:
+          let
+            nixpkgsSrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/NixOS/nixpkgs/tarball/2f3aa44ed8975f834c76d5ca91b11c42c3158097";
+              sha256 = "sha256-NXm7qYzRNNlta35BWCnmdhwLBXe+gzk3zxx3GsevUvk=";
+            };
+            rustOverlaySrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/oxalica/rust-overlay/tarball/89e26eeaafa88a2ede4778734acc794ff0299beb";
+              sha256 = "sha256-c20YZQKzQ27qC6Wh729fWRTpI7oV4+7Ur4icKssD4Wc=";
+            };
+            pkgs = import nixpkgsSrc { system = "x86_64-linux"; overlays = [ (import rustOverlaySrc) ]; };
+            rust = pkgs.rust-bin.fromRustupToolchainFile (source + "/rust-toolchain.toml");
+            musl = "${pkgs.pkgsCross.musl64.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
+            hostRustLinker = pkgs.writeShellScript "devenv-rust-linker" ''
+              exec ${pkgs.lib.getExe pkgs.clang} --ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld "$@"
+            '';
+          in pkgs.mkShell {
+            nativeBuildInputs = with pkgs; [
+              rust go pkg-config cmake meson ninja rustPlatform.bindgenHook clang
+              gnumake git file jq python3 coreutils which gawk
+            ];
+            buildInputs = [ pkgs.sqlite ];
+            # Host build scripts use the native GNU target; the musl target stays separate.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${hostRustLinker}";
+            GOROOT = "${pkgs.go}/share/go/";
+            GOTOOLCHAIN = "local";
+            shellHook = ''
+              export GOPATH="''${RUNNER_TEMP:?runner scratch is required}/go"
+              export PATH="$GOPATH/bin:$PATH"
+            '';
+            CC_x86_64_unknown_linux_musl = musl;
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = musl;
+            MUSL_CC = musl;
+            MUSL_STATIC_LDFLAGS = "-L${pkgs.pkgsStatic.libunwind}/lib";
+          }
+          MINIMAL_NIX
+
+          rc=0
+          nix-shell "$shell" --arg source "$GITHUB_WORKSPACE" --run '
+            set -euo pipefail
+            touch "$RUNNER_TEMP/entered"
+            bash -c "exit 37"
+            touch "$RUNNER_TEMP/unreachable"
+          ' || rc=$?
+          echo "shell exit $rc"
+          test "$rc" = 37
+          test -f "$RUNNER_TEMP/entered"
+          test ! -e "$RUNNER_TEMP/unreachable"
+
+  gates:
+    strategy:
+      matrix:
+        include:
+          - {pre: false, tag: '', expected: skipped}
+          - {pre: true, tag: '', expected: skipped}
+          - {pre: false, tag: v1.2.3, expected: success}
+    uses: ./.github/workflows/go-static-qualify-gates.yml
+    with:
+      pre_release: ${{ matrix.pre }}
+      release_tag: ${{ matrix.tag }}
+      expected: ${{ matrix.expected }}

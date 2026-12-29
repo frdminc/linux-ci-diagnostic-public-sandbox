@@ -1,0 +1,41 @@
+name: Nonpublishing gate probe
+on:
+  workflow_call:
+    inputs:
+      pre_release:
+        type: boolean
+      release_tag:
+        type: string
+      expected:
+        type: string
+        required: true
+permissions: {}
+jobs:
+  static:
+    if: >-
+      inputs.pre_release ||
+      github.event_name != 'pull_request' ||
+      !startsWith(github.event.pull_request.title, 'Release ')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'build gate entered'
+  release:
+    needs: static
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'release condition true, publication disabled'
+  verify:
+    if: always()
+    needs: [static, release]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          BUILT: ${{ needs.static.result }}
+          ACTUAL: ${{ needs.release.result }}
+          EXPECTED: ${{ inputs.expected }}
+        run: |
+          test "$BUILT" = success
+          test "$ACTUAL" = "$EXPECTED"
