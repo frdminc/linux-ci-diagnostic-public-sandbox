@@ -1,0 +1,61 @@
+name: Go-static phase diagnostic
+on: workflow_dispatch
+permissions: {}
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      SOURCE_SHA: 32e1c73b15f47c4209717f01493f3e6212688519
+      OVERLAY_SHA: 89e26eeaafa88a2ede4778734acc794ff0299beb
+      BOOTSTRAP_PIN: 8ce2e123397cb5ca9d260b61f2f181cfab2c07ac
+    steps:
+      - name: Start bootstrap clock
+        run: date +%s > "$RUNNER_TEMP/bootstrap-start"
+      - name: Install Nix 2.35.3
+        timeout-minutes: 5
+        uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.35.3/install
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            connect-timeout = 15
+            stalled-download-timeout = 60
+      - name: Bootstrap pinned devenv (including Nix setup, max 90 minutes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          start=$(cat "$RUNNER_TEMP/bootstrap-start")
+          cap=$((5400 - ($(date +%s) - start)))
+          if (( cap <= 15 )); then exit 124; fi
+          nix --version
+          /usr/bin/time -p timeout --kill-after=15s "$((cap - 15))s" \
+            nix -L profile install "github:NixOS/nixpkgs/$BOOTSTRAP_PIN#devenv"
+          devenv --version
+          echo "bootstrap_total_seconds=$(( $(date +%s) - start ))"
+      - name: Read only the exact public GitHub commit
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/source"
+          git init "$dir"
+          git -C "$dir" fetch --no-tags --depth=1 https://github.com/frdminc/sudo-secretspec.git "$SOURCE_SHA"
+          test "$(git -C "$dir" rev-parse FETCH_HEAD)" = "$SOURCE_SHA"
+          git -C "$dir" checkout --detach "$SOURCE_SHA"
+          test "$(jq -r '.nodes["rust-overlay"].locked.rev' "$dir/devenv.lock")" = "$OVERLAY_SHA"
+      - name: Fetch pinned Rust overlay (max 180 seconds)
+        shell: bash
+        run: |
+          set -euo pipefail
+          overlay_hash=$(jq -er '.nodes["rust-overlay"].locked.narHash' "$RUNNER_TEMP/source/devenv.lock")
+          /usr/bin/time -p timeout --kill-after=10s 170s nix -v store prefetch-file \
+            --unpack --expected-hash "$overlay_hash" \
+            "https://api.github.com/repos/oxalica/rust-overlay/tarball/$OVERLAY_SHA"
+      - name: Evaluate and enter the devenv shell only (max 600 seconds)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/source"
+          /usr/bin/time -p timeout --kill-after=10s 590s devenv --verbose shell -- \
+            bash -c 'echo "DIAGNOSTIC: shell ready"'
