@@ -1,0 +1,251 @@
+name: Go-static exact-head Linux parity
+on: workflow_dispatch
+permissions: {}
+jobs:
+  static-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - name: Bounded exact-head static build and smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=15s 4665s bash -s <<'BOUNDED_JOB'
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          export RUNNER_TEMP="$work/runtime" GITHUB_WORKSPACE="$work/public-source"
+          export PHASE_FILE="$work/phase"
+          mkdir -p "$RUNNER_TEMP"
+          source_sha=829af02793b312863f39d3e6418876a9fcef808a
+          overlay_sha=89e26eeaafa88a2ede4778734acc794ff0299beb
+          export NIX_CONFIG=$'experimental-features = nix-command flakes\nconnect-timeout = 15\nstalled-download-timeout = 60'
+          mark() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+          disk_gate() {
+            df -h "$work" "${1:-$work}"
+            df -Pk "$work" "${1:-$work}" | awk 'NR>1 && $4 < 12582912 {low=1} END {exit low}'
+          }
+          disk_gate
+          mark bootstrap_start
+          export WORK="$work"
+          cat > "$work/bootstrap.sh" <<'BOOT_SCRIPT'
+          set -euo pipefail
+          curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 45 \
+            https://releases.nixos.org/nix/nix-2.35.3/install -o "$WORK/install-nix"
+          sh "$WORK/install-nix" --daemon --yes
+          set +u
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          set -u
+          nix --version | grep -Fx 'nix (Nix) 2.35.3'
+          BOOT_SCRIPT
+          /usr/bin/time -p timeout --kill-after=15s 585s bash "$work/bootstrap.sh"
+          set +u
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          set -u
+          export PATH="$HOME/.nix-profile/bin:$PATH"
+          mark bootstrap_ok
+          disk_gate /nix/store
+          mark checkout_start
+          git init "$GITHUB_WORKSPACE"
+          timeout --kill-after=10s 170s git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 \
+            https://github.com/frdminc/sudo-secretspec.git "$source_sha"
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse FETCH_HEAD)" = "$source_sha"
+          git -C "$GITHUB_WORKSPACE" checkout --detach "$source_sha"
+          test "$(jq -er '.nodes["rust-overlay"].locked.rev' "$GITHUB_WORKSPACE/devenv.lock")" = "$overlay_sha"
+          overlay_hash=$(jq -er '.nodes["rust-overlay"].locked.narHash' "$GITHUB_WORKSPACE/devenv.lock")
+          mark overlay_fetch_start
+          /usr/bin/time -p timeout --kill-after=10s 170s nix -v store prefetch-file \
+            --unpack --expected-hash "$overlay_hash" \
+            "https://api.github.com/repos/oxalica/rust-overlay/tarball/$overlay_sha"
+          mark overlay_fetch_ok
+          cat > "$work/supervise.py" <<'SUPERVISOR_PY'
+          """Bound shell entry, Cargo staging, and link/smoke in one process group."""
+          import os
+          import pathlib
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          GIB = 1024**3
+          limits = {"shell": 600, "cargo": 2700, "go-smoke": 600}
+          marker = pathlib.Path(os.environ["PHASE_FILE"])
+          runtime = pathlib.Path(os.environ["RUNNER_TEMP"])
+
+          def free_bytes(path):
+              stat = os.statvfs(path)
+              return stat.f_bavail * stat.f_frsize
+
+          def disk():
+              return min(free_bytes(runtime), free_bytes("/nix/store"))
+
+          def interrupted(signum, _frame):
+              raise InterruptedError(f"signal {signum}")
+
+          def main(command):
+              for sig in (signal.SIGTERM, signal.SIGINT):
+                  signal.signal(sig, interrupted)
+              available = disk()
+              print(f"pre-build free GiB: {available/GIB:.1f} (floor: 12)", flush=True)
+              if available < 12 * GIB:
+                  return 75
+              with subprocess.Popen(command, start_new_session=True) as child:
+                  phase = "shell"
+                  since = time.monotonic()
+                  last_report = since
+                  result = 70
+                  try:
+                      while True:
+                          now = time.monotonic()
+                          rc = child.poll()
+                          current = marker.read_text().strip() if marker.exists() else "shell"
+                          if current != phase:
+                              if (phase, current) not in (("shell", "cargo"), ("cargo", "go-smoke")):
+                                  print(f"unexpected phase transition {phase} -> {current}", flush=True)
+                                  break
+                              print(f"{phase} duration {now-since:.1f}s; entering {current}", flush=True)
+                              phase, since = current, now
+                          if rc is not None:
+                              print(f"{phase} duration {now-since:.1f}s; child exit {rc}", flush=True)
+                              result = (rc if rc >= 0 else 128 - rc) if rc or phase == "go-smoke" else 70
+                              break
+                          if now - since >= limits[phase]:
+                              print(f"{phase}: exceeded {limits[phase]}s", flush=True)
+                              result = 124
+                              break
+                          if disk() < 6 * GIB:
+                              print(f"{phase}: free disk below 6 GiB; stopping", flush=True)
+                              result = 75
+                              break
+                          if now - last_report >= 60:
+                              print(f"{phase}: {now-since:.0f}s, {disk()/GIB:.1f} GiB free", flush=True)
+                              last_report = now
+                          time.sleep(1)
+                  except InterruptedError as err:
+                      print(err, flush=True)
+                      result = 130
+                  finally:
+                      if child.poll() is None:
+                          try:
+                              os.killpg(child.pid, signal.SIGTERM)
+                          except ProcessLookupError:
+                              pass
+                          try:
+                              child.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              try:
+                                  os.killpg(child.pid, signal.SIGKILL)
+                              except ProcessLookupError:
+                                  pass
+                              child.wait()
+                  return result
+
+          if __name__ == "__main__":
+              raise SystemExit(main(sys.argv[1:]))
+          SUPERVISOR_PY
+          cat > "$work/static-body.sh" <<'STATIC_BODY'
+          phase() { printf "%s\n" "$1" > "$PHASE_FILE.tmp"; mv "$PHASE_FILE.tmp" "$PHASE_FILE"; }
+            set -euo pipefail
+            phase cargo
+            # Stage the release musl archive + header + generated cgo LDFLAGS
+            # (cargo compiles the C deps with the musl cc via the CC_/linker env).
+            ( cd secretspec-go && SECRETSPEC_FFI_TARGET=x86_64-unknown-linux-musl \
+                SECRETSPEC_FFI_PROFILE=release bash scripts/stage-staticlib.sh )
+
+            phase go-smoke
+            # A self-contained smoke program: build it fully static and assert it.
+            smoke="$RUNNER_TEMP/ssstatic"
+            mkdir -p "$smoke"
+            cat > "$smoke/main.go" <<EOF
+          package main
+          import (
+            "fmt"
+            secretspec "github.com/cachix/secretspec/secretspec-go"
+          )
+          func main() {
+            v, err := secretspec.ABIVersion()
+            if err != nil { panic(err) }
+            fmt.Println("abi", v)
+          }
+          EOF
+            cat > "$smoke/go.mod" <<EOF
+          module example.com/ssstatic
+          go 1.23
+          require github.com/cachix/secretspec/secretspec-go v0.0.0
+          replace github.com/cachix/secretspec/secretspec-go => $GITHUB_WORKSPACE/secretspec-go
+          EOF
+            cd "$smoke"
+            GOFLAGS=-mod=mod CGO_ENABLED=1 CC="$MUSL_CC" CGO_LDFLAGS="$MUSL_STATIC_LDFLAGS" \
+              go build -buildvcs=false -tags static \
+                -ldflags "-linkmode external -extldflags \"-static\"" -o ssstatic .
+            file ssstatic
+            file ssstatic | grep -q "statically linked"
+            # ldd exits non-zero on a fully static binary, and pipefail would
+            # propagate that through the pipe (aborting under set -e even when
+            # grep matched), so capture its output first, then assert it reports
+            # no dynamic dependencies.
+            ldd_out="$(ldd ssstatic 2>&1 || true)"
+            echo "$ldd_out" | grep -qE "not a dynamic executable|statically linked"
+            ./ssstatic
+            # Verify release-shaped files locally; do not upload an artifact.
+            cd "$GITHUB_WORKSPACE/secretspec-go"
+            archive=lib/libsecretspec_linux_amd64.a
+            header=include/secretspec.h
+            flags=cgo_ldflags_linux_amd64.go
+            test -s "$archive" && test -s "$header" && test -s "$flags"
+            cmp "$header" "$GITHUB_WORKSPACE/libsecretspec/include/secretspec.h"
+            ar t "$archive" > "$RUNNER_TEMP/archive-members"
+            test -s "$RUNNER_TEMP/archive-members"
+            printf 'archive_members=%s\n' "$(wc -l < "$RUNNER_TEMP/archive-members")"
+            grep -Fx '//go:build static && !pkgconfig && linux && amd64' "$flags"
+            grep -Eq '^#cgo LDFLAGS: \${SRCDIR\}/lib/libsecretspec_linux_amd64\.a[[:blank:]]+[^[:blank:]]' "$flags"
+            awk '/^#cgo LDFLAGS:/ { for (i=4; i<=NF; ++i) if ($i ~ /^-l[[:alnum:]_:+.-]+$/ || $i == "-pthread") printf "%s ", $i; else ++withheld; printf "\nnon-library linker fields withheld: %d\n", withheld }' "$flags"
+            sha256sum "$archive" "$header" "$flags"
+            tar -czf "$RUNNER_TEMP/secretspec-go-static-x86_64-linux-musl.tar.gz" "$archive" "$header" "$flags"
+            diff -u <(printf '%s\n' "$archive" "$header" "$flags" | LC_ALL=C sort) \
+              <(tar -tzf "$RUNNER_TEMP/secretspec-go-static-x86_64-linux-musl.tar.gz" | LC_ALL=C sort)
+            printf '%s\n' 'local release layout verified'
+          STATIC_BODY
+          cd "$GITHUB_WORKSPACE"
+          mark supervised_shell_start
+          cat > "$work/minimal-static-shell.nix" <<'MINIMAL_NIX'
+          # Candidate only: provision the same core inputs without the full devenv CLI.
+          { source }:
+          let
+            nixpkgsSrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/NixOS/nixpkgs/tarball/2f3aa44ed8975f834c76d5ca91b11c42c3158097";
+              sha256 = "sha256-NXm7qYzRNNlta35BWCnmdhwLBXe+gzk3zxx3GsevUvk=";
+            };
+            rustOverlaySrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/oxalica/rust-overlay/tarball/89e26eeaafa88a2ede4778734acc794ff0299beb";
+              sha256 = "sha256-c20YZQKzQ27qC6Wh729fWRTpI7oV4+7Ur4icKssD4Wc=";
+            };
+            pkgs = import nixpkgsSrc { system = "x86_64-linux"; overlays = [ (import rustOverlaySrc) ]; };
+            rust = pkgs.rust-bin.fromRustupToolchainFile (source + "/rust-toolchain.toml");
+            musl = "${pkgs.pkgsCross.musl64.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
+            hostRustLinker = pkgs.writeShellScript "devenv-rust-linker" ''
+              exec ${pkgs.lib.getExe pkgs.clang} --ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld "$@"
+            '';
+          in pkgs.mkShell {
+            nativeBuildInputs = with pkgs; [
+              rust go pkg-config cmake meson ninja rustPlatform.bindgenHook clang
+              gnumake git file jq python3 coreutils which gawk
+            ];
+            buildInputs = [ pkgs.sqlite ];
+            # Host build scripts use the native GNU target; the musl target stays separate.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${hostRustLinker}";
+            GOROOT = "${pkgs.go}/share/go/";
+            GOTOOLCHAIN = "local";
+            shellHook = ''
+              export GOPATH="''${RUNNER_TEMP:?runner scratch is required}/go"
+              export PATH="$GOPATH/bin:$PATH"
+            '';
+            CC_x86_64_unknown_linux_musl = musl;
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = musl;
+            MUSL_CC = musl;
+            MUSL_STATIC_LDFLAGS = "-L${pkgs.pkgsStatic.libunwind}/lib";
+          }
+          MINIMAL_NIX
+          python3 "$work/supervise.py" nix-shell "$work/minimal-static-shell.nix" --arg source "$GITHUB_WORKSPACE" --run "bash '$work/static-body.sh'"
+          BOUNDED_JOB
